@@ -12,12 +12,17 @@ Once, with the `gh` command logged in.
 
    If the last one says that it already exists, that is fine.
 
-2. The signing key, where only the jobs of that environment can read it. pr2bar's key, so that pr2bar can publish here
-   later without its users trusting a new key:
+2. Make the signing key, and store it where only the jobs of that environment can read it:
 
-       gh secret set PACKAGE_SIGNING_KEY --env github-pages -R $R < pr2bar-signing-key.asc
+       export GNUPGHOME=$(mktemp -d)
+       gpg --batch --passphrase '' --quick-generate-key 'linux-repo packages' rsa4096 sign never
+       (umask 077; gpg --armor --export-secret-keys > ~/linux-repo-signing-key.asc)
+       gh secret set PACKAGE_SIGNING_KEY --env github-pages -R $R < ~/linux-repo-signing-key.asc
+       rm -rf "$GNUPGHOME"; unset GNUPGHOME
 
-   Delete the file afterwards. For a key of its own instead, make one as pr2bar's `docs/package-repository.md` shows.
+   Move `~/linux-repo-signing-key.asc` to a password manager and delete the file. Whoever has it can sign packages that
+   your users' computers trust. If it is lost, every user has to trust a new key. When pr2bar moves here, its users trust
+   this key instead of pr2bar's.
 
 3. Publish the first time:
 
