@@ -1,0 +1,287 @@
+name: Publish
+
+# Once a day: each app's new release, from apps/, goes to this repository's releases with the rpms signed (or made, when
+# the app has none), and into the dnf and apt indexes. The Pages site, https://denisl78.github.io/linux-repo/, serves the
+# dnf one. docs/setup.md has what this needs, once.
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+    inputs:
+      app:
+        description: Only this app, such as orca. Empty for all.
+        required: false
+      tag:
+        description: With an app, its release to publish, such as v1.4.327. Empty for the latest.
+        required: false
+
+permissions:
+  contents: read
+
+concurrency: publish
+
+env:
+  GH_REPO: ${{ github.repository }}
+  INDEXED: 3   # versions of each app that dnf and apt offer
+  KEPT: 5      # releases kept of each app: a computer can have an index a few hours old
+
+jobs:
+  look:
+    runs-on: ubuntu-latest
+    outputs:
+      new: ${{ steps.look.outputs.new }}
+      systems: ${{ steps.look.outputs.systems }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Look for releases that aren't in the index
+        id: look
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP: ${{ inputs.app }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          # Where each package is tried. Ubuntu 22.04, the oldest, sets the glibc the programs can need.
+          echo 'systems=["ubuntu:22.04","ubuntu:24.04","ubuntu:26.04","debian:12","debian:13","fedora:41","fedora:43"]' >> "$GITHUB_OUTPUT"
+          gh release download repo -p Packages -O - > index 2> /dev/null || : > index
+          new='[]'
+          for f in apps/${APP:-*}.env; do
+            app=$(basename "$f" .env)
+            . "$f"
+            tag=${TAG:-$(gh api "repos/$REPO/releases/latest" --jq .tag_name)}
+            [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$app: unexpected tag $tag"; exit 1; }
+            if grep -q "^Filename: $app-$tag/" index; then
+              echo "$app $tag: published already"
+            else
+              echo "$app $tag: new"
+              new=$(jq -c --arg a "$app" --arg t "$tag" --arg b "$BINARY" '. + [{app: $a, tag: $t, binary: $b}]' <<< "$new")
+            fi
+          done
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+
+  fetch:
+    needs: look
+    if: needs.look.outputs.new != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        new: ${{ fromJSON(needs.look.outputs.new) }}
+    name: fetch ${{ matrix.new.app }}
+    runs-on: ubuntu-latest
+    env:
+      APP: ${{ matrix.new.app }}
+      TAG: ${{ matrix.new.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the tools
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends rpm
+      - name: Download and check the packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/fetch.sh "$APP" "$TAG" packages
+      - name: Check the glibc they need
+        # A program needs at least the glibc it was built with: Ubuntu 22.04 has 2.35.
+        run: |
+          mkdir files
+          for f in packages/*amd64.deb; do dpkg-deb -x "$f" files; done
+          needs=$(find files -type f -exec objdump -T {} + 2> /dev/null | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -Vu | tail -1)
+          echo "needs glibc $needs"
+          test -n "$needs" && dpkg --compare-versions "$needs" le 2.35
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages-${{ matrix.new.app }}
+          path: packages
+          compression-level: 0   # compressed already
+
+  try:
+    # Installs from the package files, on clean systems, so that a missing dependency shows.
+    needs: [look, fetch]
+    if: ${{ !cancelled() && needs.look.outputs.new != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        new: ${{ fromJSON(needs.look.outputs.new) }}
+        system: ${{ fromJSON(needs.look.outputs.systems) }}
+    name: try ${{ matrix.new.app }} on ${{ matrix.system }}   # publish counts these by name
+    runs-on: ubuntu-latest
+    container: ${{ matrix.system }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages-${{ matrix.new.app }}
+          path: packages
+      - name: Install the package
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          if command -v dnf > /dev/null; then
+            dnf install -y --setopt=install_weak_deps=False ./packages/*.x86_64.rpm
+          else
+            apt-get update -q
+            apt-get install -yq --no-install-recommends ./packages/*amd64.deb
+          fi
+      - name: Check that the program finds its libraries
+        env:
+          BINARY: ${{ matrix.new.binary }}
+        run: |
+          ldd "$BINARY" | tee libs
+          ! grep 'not found' libs
+
+  publish:
+    # Apart from the rest, so that only this job, which runs no outside code, has the key and can write. Publishes each app
+    # whose packages passed on every system, also when another app's didn't.
+    needs: [look, try]
+    if: ${{ !cancelled() && needs.look.outputs.new != '[]' }}
+    runs-on: ubuntu-latest
+    environment: github-pages   # holds the key
+    permissions:
+      contents: write
+      actions: read   # for the results of try
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NEW: ${{ needs.look.outputs.new }}
+      SYSTEMS: ${{ needs.look.outputs.systems }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Pick the apps that passed
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest" \
+            --jq '.jobs[] | select(.conclusion == "success") | .name' > passed
+          systems=$(jq length <<< "$SYSTEMS")
+          jq -r '.[] | "\(.app) \(.tag)"' <<< "$NEW" | while read -r app tag; do
+            if [ "$(grep -c "^try $app on " passed)" = "$systems" ]; then
+              echo "$app $tag" >> publish
+            else
+              echo "::error::$app $tag didn't pass on every system; not publishing it"
+            fi
+          done
+          test -s publish
+          cat publish
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: packages-*
+          path: downloaded
+      - name: Install the tools
+        run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends createrepo-c rpm apt-utils gnupg
+      - name: Import the key
+        env:
+          KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}
+        run: |
+          GNUPGHOME=$(mktemp -d)
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          gpg --batch --quiet --import <<< "$KEY"
+      - name: Sign the new rpms
+        run: |
+          key=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')
+          mkdir packages
+          while read -r app tag; do
+            mv "downloaded/packages-$app" "packages/$app-$tag"
+            for f in "packages/$app-$tag"/*.rpm; do
+              rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name $key" \
+                --define "_gpg_sign_cmd_extra_args --batch" --addsign "$f"
+            done
+          done < publish
+      - name: Get the packages of the versions before
+        run: |
+          gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName' > releases
+          for f in apps/*.env; do
+            app=$(basename "$f" .env)
+            { grep -E "^$app-v[0-9.]+$" releases; ls packages | grep -E "^$app-v"; } | sort -Vru | head -n "$INDEXED" |
+              while read -r tag; do
+                [ -d "packages/$tag" ] || gh release download "$tag" --pattern '*.rpm' --pattern '*.deb' --dir "packages/$tag"
+              done
+          done
+          ls packages
+      - name: Make the index
+        run: bash scripts/make-index.sh packages index "https://github.com/$GITHUB_REPOSITORY/releases/download"
+      - name: Publish the releases
+        run: |
+          while read -r app tag; do
+            . "apps/$app.env"
+            # Left from a run that stopped halfway: it isn't in the index.
+            gh release delete "$app-$tag" --yes --cleanup-tag 2> /dev/null || true
+            gh release create "$app-$tag" "packages/$app-$tag"/* --title "$app ${tag#v}" --notes \
+              "The packages of [$REPO ${tag#v}](https://github.com/$REPO/releases/tag/$tag), for the package repository."
+          done < publish
+      - name: Publish the index
+        run: |
+          gh release view repo > /dev/null 2>&1 || gh release create repo --latest=false --title "Package index" \
+            --notes "The apt index, and the dnf index that the Pages site serves. Made by the Publish workflow; don't edit."
+          # The lists before InRelease, which names them, so that apt finds the ones it names a moment sooner.
+          gh release upload repo index/apt/Packages index/apt/Packages.gz index/rpm.tar --clobber
+          gh release upload repo index/apt/Release index/apt/Release.gpg index/apt/InRelease --clobber
+      - name: Delete the old releases
+        run: |
+          gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName' > releases
+          for f in apps/*.env; do
+            app=$(basename "$f" .env)
+            grep -E "^$app-v[0-9.]+$" releases | sort -Vr | tail -n +$((KEPT + 1)) | while read -r tag; do
+              gh release delete "$tag" --yes --cleanup-tag
+            done
+          done
+
+  site:
+    # Every day, also without a new release: makes up for a run that stopped before the site had the index.
+    needs: [look, publish]
+    if: ${{ !cancelled() && needs.look.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: github-pages   # holds the key
+    outputs:
+      changed: ${{ steps.make.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Make the site, if it doesn't have the index
+        id: make
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}
+          URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
+        run: |
+          gh release download repo -p rpm.tar
+          tar -xOf rpm.tar rpm/repodata/repomd.xml > ours
+          if curl -fsS "$URL/rpm/repodata/repomd.xml" | cmp -s - ours; then
+            echo "The site has it"
+            echo changed=false >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          gpg --batch --quiet --import <<< "$KEY"
+          bash scripts/make-site.sh rpm.tar site "$URL" "https://github.com/$GITHUB_REPOSITORY/releases/download"
+          echo changed=true >> "$GITHUB_OUTPUT"
+      - if: steps.make.outputs.changed == 'true'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    # A job of its own, as in GitHub's examples: right after the upload, in the same job, the artifact list may not show
+    # it yet, and the deploy then fails with "No artifacts named github-pages".
+    needs: site
+    if: ${{ !cancelled() && needs.site.outputs.changed == 'true' }}
+    runs-on: ubuntu-latest
+    environment: github-pages
+    concurrency: deploy
+    permissions:
+      actions: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Wait for the upload to be listed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 1 24); do
+            found=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '[.artifacts[] | select(.name == "github-pages")] | length')
+            [ "$found" -ge 1 ] && exit 0
+            sleep 5
+          done
+          echo "The github-pages upload isn't listed after 2 minutes; deploying anyway"
+      - uses: actions/deploy-pages@v5
