@@ -1,7 +1,7 @@
 name: Publish
 
-# Once a day: each app's new release, from apps/, goes to this repository's releases with the rpms signed (or made, when
-# the app has none), and into the dnf and apt indexes. The Pages site, https://denisl78.github.io/linux-repo/, serves the
+# Once a day: each app's new release, from apps/, is built from its source, and goes to this repository's releases with
+# the rpms signed, and into the dnf and apt indexes. The Pages site, https://denisl78.github.io/linux-repo/, serves the
 # dnf one. docs/setup.md has what this needs, once.
 on:
   schedule:
@@ -30,6 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       new: ${{ steps.look.outputs.new }}
+      builds: ${{ steps.look.outputs.builds }}
       systems: ${{ steps.look.outputs.systems }}
     steps:
       - uses: actions/checkout@v7
@@ -45,7 +46,7 @@ jobs:
           # Where each package is tried: the newest of each. The glibc check in fetch stands for the older ones.
           echo 'systems=["ubuntu:26.04","fedora:45"]' >> "$GITHUB_OUTPUT"
           gh release download repo -p Packages -O - > index 2> /dev/null || : > index
-          new='[]'
+          new='[]' builds='[]'
           for f in apps/${APP:-*}.env; do
             app=$(basename "$f" .env)
             . "$f"
@@ -53,21 +54,60 @@ jobs:
             [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$app: unexpected tag $tag"; exit 1; }
             if grep -q "^Filename: $app-$tag/" index; then
               echo "$app $tag: published already"
-            else
-              echo "$app $tag: new"
-              new=$(jq -c --arg a "$app" --arg t "$tag" --arg b "$BINARY" '. + [{app: $a, tag: $t, binary: $b}]' <<< "$new")
+              continue
             fi
+            echo "$app $tag: new"
+            new=$(jq -c --arg a "$app" --arg t "$tag" --arg b "$BINARY" '. + [{app: $a, tag: $t, binary: $b}]' <<< "$new")
+            for arch in $ARCHES; do
+              for build in $BUILDS; do
+                builds=$(jq -c --arg a "$app" --arg t "$tag" --arg arch "$arch" --arg k "${build%%:*}" --arg i "${build#*:}" \
+                  '. + [{app: $a, tag: $t, arch: $arch, kind: $k, image: $i,
+                         runner: (if $arch == "arm64" then "ubuntu-24.04-arm" else "ubuntu-latest" end)}]' <<< "$builds")
+              done
+            done
           done
-          echo "new=$new" >> "$GITHUB_OUTPUT"
+          printf 'new=%s\nbuilds=%s\n' "$new" "$builds" | tee -a "$GITHUB_OUTPUT"
 
-  fetch:
+  build:
+    # Runs the apps' own build, and code from thousands of their packages: no secrets, and it can't write.
     needs: look
     if: needs.look.outputs.new != '[]'
     strategy:
       fail-fast: false
       matrix:
+        build: ${{ fromJSON(needs.look.outputs.builds) }}
+    name: build ${{ matrix.build.app }} ${{ matrix.build.kind }} ${{ matrix.build.arch }}
+    runs-on: ${{ matrix.build.runner }}
+    timeout-minutes: 120
+    env:
+      APP: ${{ matrix.build.app }}
+      TAG: ${{ matrix.build.tag }}
+      KIND: ${{ matrix.build.kind }}
+      IMAGE: ${{ matrix.build.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Make room
+        # The builds need more than the 14 GB a runner has free.
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+      - name: Build
+        # In a container of the system the package is for. build/<app>.sh gets the release's source itself.
+        run: docker run --rm -v "$PWD:/work:ro" -v "$RUNNER_TEMP:/out" "$IMAGE" bash "/work/build/$APP.sh" "$TAG" "$KIND" /out/packages
+      - uses: actions/upload-artifact@v7
+        with:
+          name: build-${{ matrix.build.app }}-${{ matrix.build.kind }}-${{ matrix.build.arch }}
+          path: ${{ runner.temp }}/packages
+          compression-level: 0   # compressed already
+
+  assemble:
+    needs: [look, build]
+    if: ${{ !cancelled() && needs.look.outputs.new != '[]' }}
+    strategy:
+      fail-fast: false
+      matrix:
         new: ${{ fromJSON(needs.look.outputs.new) }}
-    name: fetch ${{ matrix.new.app }}
+    name: assemble ${{ matrix.new.app }}
     runs-on: ubuntu-latest
     env:
       APP: ${{ matrix.new.app }}
@@ -76,17 +116,18 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: build-${{ matrix.new.app }}-*
+          merge-multiple: true
+          path: packages
       - name: Install the tools
         run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends rpm
-      - name: Download and check the packages
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: bash scripts/fetch.sh "$APP" "$TAG" packages
+      - name: Check the packages, and make the missing rpms
+        run: bash scripts/check.sh "$APP" "$TAG" packages
       - name: Check the glibc they need
-        # A program needs at least the glibc it was built with: Ubuntu 22.04 has 2.35. GLIBC_EXCEPT in the app's file
-        # names the paths that may need more.
+        # A program needs at least the glibc it was built with: Ubuntu 22.04 has 2.35.
         run: |
-          . "apps/$APP.env"
           mkdir files
           for f in packages/*amd64.deb; do dpkg-deb -x "$f" files; done
           find files -type f -print0 | while IFS= read -r -d '' f; do
@@ -95,11 +136,6 @@ jobs:
             [ -z "$v" ] || printf '%s %s\n' "$v" "${f#files}"
           done | sort -V > needs
           tail -3 needs
-          if [ -n "${GLIBC_EXCEPT:-}" ]; then
-            grep -F -- "$GLIBC_EXCEPT" needs | sed 's/^/excepted: /' || true
-            grep -vF -- "$GLIBC_EXCEPT" needs > kept || true
-            mv kept needs
-          fi
           too_new=$(awk '{ print $1 }' needs | while read -r v; do if dpkg --compare-versions "$v" gt 2.35; then echo "$v"; fi; done | sort -Vu)
           [ -s needs ] && [ -z "$too_new" ] || { grep -E "^(${too_new//$'\n'/|}) " needs; echo "::error::Needs glibc $too_new"; exit 1; }
       - uses: actions/upload-artifact@v7
@@ -110,7 +146,7 @@ jobs:
 
   try:
     # Installs from the package files, on clean systems, so that a missing dependency shows.
-    needs: [look, fetch]
+    needs: [look, assemble]
     if: ${{ !cancelled() && needs.look.outputs.new != '[]' }}
     strategy:
       fail-fast: false
