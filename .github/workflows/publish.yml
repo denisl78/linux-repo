@@ -83,13 +83,25 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/fetch.sh "$APP" "$TAG" packages
       - name: Check the glibc they need
-        # A program needs at least the glibc it was built with: Ubuntu 22.04 has 2.35.
+        # A program needs at least the glibc it was built with: Ubuntu 22.04 has 2.35. GLIBC_EXCEPT in the app's file
+        # names the paths that may need more.
         run: |
+          . "apps/$APP.env"
           mkdir files
           for f in packages/*amd64.deb; do dpkg-deb -x "$f" files; done
-          needs=$(find files -type f -exec objdump -T {} + 2> /dev/null | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -Vu | tail -1)
-          echo "needs glibc $needs"
-          test -n "$needs" && dpkg --compare-versions "$needs" le 2.35
+          find files -type f -print0 | while IFS= read -r -d '' f; do
+            # objdump and grep fail on the files that aren't programs, or need no glibc.
+            v=$(set +o pipefail; objdump -T "$f" 2> /dev/null | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -V | tail -1)
+            [ -z "$v" ] || printf '%s %s\n' "$v" "${f#files}"
+          done | sort -V > needs
+          tail -3 needs
+          if [ -n "${GLIBC_EXCEPT:-}" ]; then
+            grep -F -- "$GLIBC_EXCEPT" needs | sed 's/^/excepted: /' || true
+            grep -vF -- "$GLIBC_EXCEPT" needs > kept || true
+            mv kept needs
+          fi
+          too_new=$(awk '{ print $1 }' needs | while read -r v; do if dpkg --compare-versions "$v" gt 2.35; then echo "$v"; fi; done | sort -Vu)
+          [ -s needs ] && [ -z "$too_new" ] || { grep -E "^(${too_new//$'\n'/|}) " needs; echo "::error::Needs glibc $too_new"; exit 1; }
       - uses: actions/upload-artifact@v7
         with:
           name: packages-${{ matrix.new.app }}
@@ -162,10 +174,6 @@ jobs:
           done
           test -s publish
           cat publish
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: packages-*
-          path: downloaded
       - name: Install the tools
         run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends createrepo-c rpm apt-utils gnupg
       - name: Import the key
@@ -180,7 +188,7 @@ jobs:
           key=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')
           mkdir packages
           while read -r app tag; do
-            mv "downloaded/packages-$app" "packages/$app-$tag"
+            gh run download "$GITHUB_RUN_ID" -n "packages-$app" -D "packages/$app-$tag"
             for f in "packages/$app-$tag"/*.rpm; do
               rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name $key" \
                 --define "_gpg_sign_cmd_extra_args --batch" --addsign "$f"
@@ -244,7 +252,11 @@ jobs:
           KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}
           URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}
         run: |
-          gh release download repo -p rpm.tar
+          if ! gh release download repo -p rpm.tar; then
+            echo "::warning::No index yet"
+            echo changed=false >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           tar -xOf rpm.tar rpm/repodata/repomd.xml > ours
           if curl -fsS "$URL/rpm/repodata/repomd.xml" | cmp -s - ours; then
             echo "The site has it"
