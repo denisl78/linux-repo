@@ -29,8 +29,7 @@ New versions then come with your system's updates.
 2. **fetch**: downloads the .deb and .rpm files and checks them against the sha512 values of the release's
    `latest-linux*.yml`. When there are no rpms, `scripts/deb2rpm.sh` makes them from the debs. Fails when a program needs
    a glibc newer than Ubuntu 22.04's.
-3. **try**: installs each package on Ubuntu 22.04, 24.04 and 26.04, Debian 12 and 13, and Fedora 41 and 43, and checks
-   that the program finds its libraries.
+3. **try**: installs each package on Ubuntu 26.04 and Fedora 45, and checks that the program finds its libraries.
 4. **publish**: signs the rpms, puts each app that passed everywhere into a release `<app>-<tag>`, and makes the signed
    indexes of the last 3 versions of every app with `scripts/make-index.sh`. Keeps 5 releases of each app.
 5. **site** and **deploy**: when the Pages site doesn't have this dnf index yet, makes it with `scripts/make-site.sh` and
