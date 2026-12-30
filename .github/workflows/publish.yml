@@ -9,10 +9,10 @@ on:
   workflow_dispatch:
     inputs:
       app:
-        description: Only this app, such as orca. Empty for all.
+        description: Only this app, such as t3code. Empty for all.
         required: false
       tag:
-        description: With an app, its release to publish, such as v1.4.327. Empty for the latest.
+        description: With an app, its release to publish, such as v0.1.18. Empty for the latest.
         required: false
 
 permissions:
@@ -31,7 +31,7 @@ jobs:
     outputs:
       new: ${{ steps.look.outputs.new }}
       builds: ${{ steps.look.outputs.builds }}
-      systems: ${{ steps.look.outputs.systems }}
+      tries: ${{ steps.look.outputs.tries }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -43,39 +43,22 @@ jobs:
           APP: ${{ inputs.app }}
           TAG: ${{ inputs.tag }}
         run: |
-          # Where each package is tried: the newest of each. The glibc check in fetch stands for the older ones.
-          echo 'systems=["ubuntu:26.04","fedora:45"]' >> "$GITHUB_OUTPUT"
-          gh release download repo -p Packages -O - > index 2> /dev/null || : > index
-          new='[]' builds='[]'
-          for f in apps/${APP:-*}.env; do
-            app=$(basename "$f" .env)
-            . "$f"
-            tag=${TAG:-$(gh api "repos/$REPO/releases/latest" --jq .tag_name)}
-            [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$app: unexpected tag $tag"; exit 1; }
-            if grep -q "^Filename: $app-$tag/" index; then
-              echo "$app $tag: published already"
-              continue
-            fi
-            echo "$app $tag: new"
-            new=$(jq -c --arg a "$app" --arg t "$tag" --arg b "$BINARY" '. + [{app: $a, tag: $t, binary: $b}]' <<< "$new")
-            for arch in $ARCHES; do
-              for build in $BUILDS; do
-                builds=$(jq -c --arg a "$app" --arg t "$tag" --arg arch "$arch" --arg k "${build%%:*}" --arg i "${build#*:}" \
-                  '. + [{app: $a, tag: $t, arch: $arch, kind: $k, image: $i,
-                         runner: (if $arch == "arm64" then "ubuntu-24.04-arm" else "ubuntu-latest" end)}]' <<< "$builds")
-              done
-            done
-          done
-          printf 'new=%s\nbuilds=%s\n' "$new" "$builds" | tee -a "$GITHUB_OUTPUT"
+          # No index only when there is no such release yet. When it just can't be had, stop: all would be published again.
+          gh release list --limit 1000 --json tagName --jq '.[].tagName' > releases
+          if grep -qx repo releases; then gh release download repo -p Packages -O index; else : > index; fi
+          bash scripts/look.sh index > found
+          tee -a "$GITHUB_OUTPUT" < found
 
   build:
     # Runs the apps' own build, and code from thousands of their packages: no secrets, and it can't write.
+    # When this, assemble or try fails, the app isn't published, and the run goes on and doesn't fail: pick warns.
     needs: look
     if: needs.look.outputs.new != '[]'
     strategy:
       fail-fast: false
       matrix:
         build: ${{ fromJSON(needs.look.outputs.builds) }}
+    continue-on-error: true
     name: build ${{ matrix.build.app }} ${{ matrix.build.kind }} ${{ matrix.build.arch }}
     runs-on: ${{ matrix.build.runner }}
     timeout-minutes: 120
@@ -83,7 +66,6 @@ jobs:
       APP: ${{ matrix.build.app }}
       TAG: ${{ matrix.build.tag }}
       KIND: ${{ matrix.build.kind }}
-      IMAGE: ${{ matrix.build.image }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -92,26 +74,26 @@ jobs:
         # The builds need more than the 14 GB a runner has free.
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
       - name: Build
-        # In a container of the system the package is for. build/<app>.sh gets the release's source itself.
-        run: docker run --rm -v "$PWD:/work:ro" -v "$RUNNER_TEMP:/out" "$IMAGE" bash "/work/build/$APP.sh" "$TAG" "$KIND" /out/packages
+        run: bash scripts/build.sh "$APP" "$TAG" "$KIND" packages
       - uses: actions/upload-artifact@v7
         with:
           name: build-${{ matrix.build.app }}-${{ matrix.build.kind }}-${{ matrix.build.arch }}
-          path: ${{ runner.temp }}/packages
+          path: packages
           compression-level: 0   # compressed already
 
   assemble:
     needs: [look, build]
-    if: ${{ !cancelled() && needs.look.outputs.new != '[]' }}
+    if: ${{ !cancelled() && needs.look.result == 'success' && needs.look.outputs.new != '[]' }}
     strategy:
       fail-fast: false
       matrix:
         new: ${{ fromJSON(needs.look.outputs.new) }}
+    continue-on-error: true
     name: assemble ${{ matrix.new.app }}
     runs-on: ubuntu-latest
     env:
       APP: ${{ matrix.new.app }}
-      TAG: ${{ matrix.new.tag }}
+      VERSION: ${{ matrix.new.version }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -124,20 +106,7 @@ jobs:
       - name: Install the tools
         run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends rpm
       - name: Check the packages, and make the missing rpms
-        run: bash scripts/check.sh "$APP" "$TAG" packages
-      - name: Check the glibc they need
-        # A program needs at least the glibc it was built with: Ubuntu 22.04 has 2.35.
-        run: |
-          mkdir files
-          for f in packages/*amd64.deb; do dpkg-deb -x "$f" files; done
-          find files -type f -print0 | while IFS= read -r -d '' f; do
-            # objdump and grep fail on the files that aren't programs, or need no glibc.
-            v=$(set +o pipefail; objdump -T "$f" 2> /dev/null | grep -oE 'GLIBC_[0-9.]+' | sed 's/GLIBC_//' | sort -V | tail -1)
-            [ -z "$v" ] || printf '%s %s\n' "$v" "${f#files}"
-          done | sort -V > needs
-          tail -3 needs
-          too_new=$(awk '{ print $1 }' needs | while read -r v; do if dpkg --compare-versions "$v" gt 2.35; then echo "$v"; fi; done | sort -Vu)
-          [ -s needs ] && [ -z "$too_new" ] || { grep -E "^(${too_new//$'\n'/|}) " needs; echo "::error::Needs glibc $too_new"; exit 1; }
+        run: bash scripts/check.sh "$APP" "$VERSION" packages
       - uses: actions/upload-artifact@v7
         with:
           name: packages-${{ matrix.new.app }}
@@ -147,69 +116,86 @@ jobs:
   try:
     # Installs from the package files, on clean systems, so that a missing dependency shows.
     needs: [look, assemble]
-    if: ${{ !cancelled() && needs.look.outputs.new != '[]' }}
+    if: ${{ !cancelled() && needs.look.result == 'success' && needs.look.outputs.new != '[]' }}
     strategy:
       fail-fast: false
       matrix:
-        new: ${{ fromJSON(needs.look.outputs.new) }}
-        system: ${{ fromJSON(needs.look.outputs.systems) }}
-    name: try ${{ matrix.new.app }} on ${{ matrix.system }}   # publish counts these by name
-    runs-on: ubuntu-latest
-    container: ${{ matrix.system }}
+        try: ${{ fromJSON(needs.look.outputs.tries) }}
+    continue-on-error: true
+    name: try ${{ matrix.try.app }} on ${{ matrix.try.system }} ${{ matrix.try.arch }}   # pick counts these by name
+    runs-on: ${{ matrix.try.runner }}
+    container: ${{ matrix.try.system }}
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: packages-${{ matrix.new.app }}
+          name: packages-${{ matrix.try.app }}
           path: packages
       - name: Install the package
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           if command -v dnf > /dev/null; then
-            dnf install -y --setopt=install_weak_deps=False ./packages/*.x86_64.rpm
+            dnf install -y --setopt=install_weak_deps=False ./packages/*."$(uname -m)".rpm
           else
             apt-get update -q
-            apt-get install -yq --no-install-recommends ./packages/*amd64.deb
+            apt-get install -yq --no-install-recommends ./packages/*"$(dpkg --print-architecture)".deb
           fi
-      - name: Check that the program finds its libraries
+      - name: Check that the program finds its libraries   # pick looks for this step by name
         env:
-          BINARY: ${{ matrix.new.binary }}
+          BINARY: ${{ matrix.try.binary }}
         run: |
           ldd "$BINARY" | tee libs
           ! grep 'not found' libs
 
-  publish:
-    # Apart from the rest, so that only this job, which runs no outside code, has the key and can write. Publishes each app
-    # whose packages passed on every system, also when another app's didn't.
+  pick:
+    # The apps whose packages passed on every system. The steps tell, as a job that may fail can count as passed.
     needs: [look, try]
-    if: ${{ !cancelled() && needs.look.outputs.new != '[]' }}
+    if: ${{ !cancelled() && needs.look.result == 'success' && needs.look.outputs.new != '[]' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      passed: ${{ steps.pick.outputs.passed }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW: ${{ needs.look.outputs.new }}
+          TRIES: ${{ needs.look.outputs.tries }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest" --jq '.jobs[] |
+            select(any(.steps[]?; .name == "Check that the program finds its libraries" and .conclusion == "success")) | .name' > ok
+          passed='[]'
+          while read -r app version; do
+            tries=$(jq --arg a "$app" 'map(select(.app == $a)) | length' <<< "$TRIES")
+            if [ "$(grep -c "^try $app on " ok)" = "$tries" ]; then
+              passed=$(jq -c --arg a "$app" --argjson new "$NEW" '. + ($new | map(select(.app == $a)))' <<< "$passed")
+              echo "- $app $version: passed" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "::warning::$app $version didn't build or pass on every system; not publishing it"
+              echo "- $app $version: **failed**, not published" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done < <(jq -r '.[] | "\(.app) \(.version)"' <<< "$NEW")
+          echo "passed=$passed" | tee -a "$GITHUB_OUTPUT"
+
+  publish:
+    # Apart from the rest, so that only this job, which runs no outside code, has the key and can write.
+    needs: pick
+    if: ${{ !cancelled() && needs.pick.result == 'success' && needs.pick.outputs.passed != '[]' }}
     runs-on: ubuntu-latest
     environment: github-pages   # holds the key
     permissions:
       contents: write
-      actions: read   # for the results of try
+      actions: read   # for the packages of this run
     env:
       GH_TOKEN: ${{ github.token }}
-      NEW: ${{ needs.look.outputs.new }}
-      SYSTEMS: ${{ needs.look.outputs.systems }}
+      PASSED: ${{ needs.pick.outputs.passed }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Pick the apps that passed
-        run: |
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest" \
-            --jq '.jobs[] | select(.conclusion == "success") | .name' > passed
-          systems=$(jq length <<< "$SYSTEMS")
-          jq -r '.[] | "\(.app) \(.tag)"' <<< "$NEW" | while read -r app tag; do
-            if [ "$(grep -c "^try $app on " passed)" = "$systems" ]; then
-              echo "$app $tag" >> publish
-            else
-              echo "::error::$app $tag didn't pass on every system; not publishing it"
-            fi
-          done
-          test -s publish
-          cat publish
+      - name: List the apps that passed
+        run: jq -r '.[] | "\(.app) \(.version) \(.tag)"' <<< "$PASSED" | tee publish
       - name: Install the tools
         run: sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends createrepo-c rpm apt-utils gnupg
       - name: Import the key
@@ -225,9 +211,9 @@ jobs:
         run: |
           key=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')
           mkdir packages
-          while read -r app tag; do
-            gh run download "$GITHUB_RUN_ID" -n "packages-$app" -D "packages/$app-$tag"
-            for f in "packages/$app-$tag"/*.rpm; do
+          while read -r app version _; do
+            gh run download "$GITHUB_RUN_ID" -n "packages-$app" -D "packages/$app-v$version"
+            for f in "packages/$app-v$version"/*.rpm; do
               rpmsign --define "__gpg $(command -v gpg)" --define "_gpg_name $key" \
                 --define "_gpg_sign_cmd_extra_args --batch" --addsign "$f"
             done
@@ -235,8 +221,8 @@ jobs:
       - name: Get the packages of the versions before
         run: |
           gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName' > releases
-          for f in apps/*.env; do
-            app=$(basename "$f" .env)
+          for f in apps/*/; do
+            app=$(basename "$f")
             { grep -E "^$app-v[0-9.]+$" releases; ls packages | grep -E "^$app-v"; } | sort -Vru | head -n "$INDEXED" |
               while read -r tag; do
                 [ -d "packages/$tag" ] || gh release download "$tag" --pattern '*.rpm' --pattern '*.deb' --dir "packages/$tag"
@@ -247,12 +233,13 @@ jobs:
         run: bash scripts/make-index.sh packages index "https://github.com/$GITHUB_REPOSITORY/releases/download"
       - name: Publish the releases
         run: |
-          while read -r app tag; do
-            . "apps/$app.env"
+          . scripts/app.sh
+          while read -r app version tag; do
+            load_app "$app"
             # Left from a run that stopped halfway: it isn't in the index.
-            gh release delete "$app-$tag" --yes --cleanup-tag 2> /dev/null || true
-            gh release create "$app-$tag" "packages/$app-$tag"/* --title "$app ${tag#v}" --notes \
-              "The packages of [$REPO ${tag#v}](https://github.com/$REPO/releases/tag/$tag), for the package repository."
+            gh release delete "$app-v$version" --yes --cleanup-tag 2> /dev/null || true
+            gh release create "$app-v$version" "packages/$app-v$version"/* --title "$app $version" --notes \
+              "Packages built from the source of [$REPO $version](https://github.com/$REPO/releases/tag/$tag), for the package repository."
           done < publish
       - name: Publish the index
         run: |
@@ -264,8 +251,8 @@ jobs:
       - name: Delete the old releases
         run: |
           gh release list --exclude-drafts --limit 1000 --json tagName --jq '.[].tagName' > releases
-          for f in apps/*.env; do
-            app=$(basename "$f" .env)
+          for f in apps/*/; do
+            app=$(basename "$f")
             grep -E "^$app-v[0-9.]+$" releases | sort -Vr | tail -n +$((KEPT + 1)) | while read -r tag; do
               gh release delete "$tag" --yes --cleanup-tag
             done
