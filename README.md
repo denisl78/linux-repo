@@ -7,8 +7,9 @@ https://denisl78.github.io/linux-repo/.
 | --- | --- | --- |
 | [Orca](https://github.com/stablyai/orca) | Its .rpm and .deb | `orca-ide` |
 | [T3 Code](https://github.com/pingdotgg/t3code) | Its .deb; the .rpm is made from it | `t3code` |
+| [pr2bar](https://github.com/denisl78/pr2bar) | Its .rpm and .deb, amd64 only | `pr2bar` |
 
-amd64 and arm64. Ubuntu 22.04, Debian 12 and Fedora 41, or later.
+amd64 and arm64, except where it says. Ubuntu 22.04, Debian 12 and Fedora 41, or later.
 
 ## Install
 
@@ -27,7 +28,7 @@ New versions then come with your system's updates.
 
 1. **look**: for each app in `apps/`, takes its latest release (not pre-releases), and keeps the ones not in the index yet.
 2. **fetch**: downloads the .deb and .rpm files and checks them against the sha512 values of the release's
-   `latest-linux*.yml`. When there are no rpms, `scripts/deb2rpm.sh` makes them from the debs. Fails when a program needs
+   `latest-linux*.yml`, or, for a release without them, against the sha256 GitHub records for each file it holds. When there are no rpms, `scripts/deb2rpm.sh` makes them from the debs. Fails when a program needs
    a glibc newer than Ubuntu 22.04's.
 3. **try**: installs each package on Ubuntu 26.04 and Fedora 45, and checks that the program finds its libraries.
 4. **publish**: signs the rpms, puts each app that passed everywhere into a release `<app>-<tag>`, and makes the signed
@@ -42,9 +43,11 @@ The packages, 200 to 250 MB each, are too big for GitHub Pages, so they stay in 
 
 ## Add an app
 
-Add `apps/<name>.env` (see the two there), with the GitHub repository, the package's name and the program's path. If its
-releases have no rpms, add the dependencies by Fedora's names, and the command to link. The app's releases need
-electron-builder's `latest-linux.yml` and `latest-linux-arm64.yml`, which have the checksums.
+Add `apps/<name>.env` (see the ones there), with the GitHub repository, the package's name and the program's path. If its
+releases have no rpms, add the dependencies by Fedora's names, and the command to link. The checksums come from
+electron-builder's `latest-linux.yml` and `latest-linux-arm64.yml` when the releases have them, else from GitHub's
+record of each file. `ARCHES=amd64` is for an app built only for amd64, and `ASSETS` picks the app's files when its
+releases also hold another app's (see `pr2bar.env`).
 
 To publish one app's release by hand: `gh workflow run publish.yml -f app=orca -f tag=v1.4.327`.
 
