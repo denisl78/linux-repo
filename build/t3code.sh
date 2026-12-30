@@ -36,6 +36,7 @@ WRAPPER
 chmod +x /usr/local/bin/readelf
 
 pnpm install --frozen-lockfile
-pnpm exec node scripts/build-desktop-artifact.ts --platform linux --target deb --arch "$arch"
+# The source's package.json has the version before the release's; T3 Code's release workflow passes it like this.
+T3CODE_DESKTOP_VERSION=${tag#v} pnpm exec node scripts/build-desktop-artifact.ts --platform linux --target deb --arch "$arch"
 find . -path ./node_modules -prune -o -name '*.deb' -newer package.json -print | xargs -r cp -t "$out"
 ls -l "$out"
